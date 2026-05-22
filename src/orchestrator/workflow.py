@@ -13,13 +13,25 @@ class StepStatus(Enum):
     SKIPPED = "skipped"
 
 
+class WorkflowConditionError(RuntimeError):
+    """Raised when a workflow condition is unsafe or cannot be evaluated."""
+
+
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        retries: int = 0,
+        timeout: int = 300,
+        condition: Optional[Callable[[], bool]] = None,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
         self.retries = retries
         self.timeout = timeout
+        self.condition = condition
         self.status = StepStatus.PENDING
         self.result: Any = None
         self.error: Optional[str] = None
@@ -33,6 +45,7 @@ class Workflow:
         self.steps: List[WorkflowStep] = []
         self._step_map: Dict[str, WorkflowStep] = {}
         self.status = StepStatus.PENDING
+        self.audit_log: List[Dict[str, str]] = []
 
     def add_step(self, step: WorkflowStep) -> "Workflow":
         self.steps.append(step)
@@ -41,6 +54,37 @@ class Workflow:
 
     def get_step(self, step_id: str) -> Optional[WorkflowStep]:
         return self._step_map.get(step_id)
+
+    def _lifecycle_snapshot(self) -> Dict[str, Any]:
+        return {
+            "workflow_status": self.status,
+            "steps": {
+                step.id: {
+                    "status": step.status,
+                    "result": step.result,
+                    "error": step.error,
+                }
+                for step in self.steps
+            },
+        }
+
+    def _restore_lifecycle(self, snapshot: Dict[str, Any]) -> None:
+        self.status = snapshot["workflow_status"]
+        for step in self.steps:
+            step_snapshot = snapshot["steps"][step.id]
+            step.status = step_snapshot["status"]
+            step.result = step_snapshot["result"]
+            step.error = step_snapshot["error"]
+
+    def _audit(self, event: str, step: WorkflowStep, reason: str) -> None:
+        self.audit_log.append(
+            {
+                "event": event,
+                "step_id": step.id,
+                "step_name": step.name,
+                "reason": reason,
+            }
+        )
 
 
 class WorkflowManager:
@@ -68,6 +112,24 @@ class WorkflowManager:
 
         workflow.status = StepStatus.RUNNING
         for step in workflow.steps:
+            if step.condition is not None:
+                try:
+                    should_run = self._evaluate_condition(workflow, step)
+                except WorkflowConditionError as e:
+                    step.status = StepStatus.FAILED
+                    step.error = str(e)
+                    workflow.status = StepStatus.FAILED
+                    return False
+
+                if not should_run:
+                    step.status = StepStatus.SKIPPED
+                    workflow._audit(
+                        "condition_skipped",
+                        step,
+                        "condition returned false",
+                    )
+                    continue
+
             step.status = StepStatus.RUNNING
             try:
                 result = step.handler()
@@ -81,6 +143,37 @@ class WorkflowManager:
 
         workflow.status = StepStatus.COMPLETED
         return True
+
+    def _evaluate_condition(
+        self,
+        workflow: Workflow,
+        step: WorkflowStep,
+    ) -> bool:
+        snapshot = workflow._lifecycle_snapshot()
+
+        try:
+            result = step.condition()
+        except Exception:
+            workflow._restore_lifecycle(snapshot)
+            workflow._audit(
+                "condition_rejected",
+                step,
+                "condition raised an exception",
+            )
+            raise WorkflowConditionError("condition evaluation failed")
+
+        if workflow._lifecycle_snapshot() != snapshot:
+            workflow._restore_lifecycle(snapshot)
+            workflow._audit(
+                "condition_rejected",
+                step,
+                "condition changed workflow lifecycle state",
+            )
+            raise WorkflowConditionError(
+                "condition evaluation changed workflow lifecycle state"
+            )
+
+        return bool(result)
 
 # 2019-03-27T19:58:07 update
 
